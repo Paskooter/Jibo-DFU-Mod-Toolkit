@@ -50,6 +50,7 @@ jobs:
           $text = $out -join "`n"
           if ($code -eq 0 -or $text -notmatch 'FAIL scenario: usb-declined' -or $text -notmatch 'Cannot overwrite variable Error') { throw ('RED not reproduced (exit ' + $code + ')') }
           Write-Output 'RED reproduced on Windows PowerShell 5.1: v1.0.5 masks the USB handoff failure.'
+          exit 0  # the expected failing child left LASTEXITCODE=1, which the step wrapper would report
       - name: GREEN - every bootstrap scenario with the fix
         shell: powershell
         run: |
