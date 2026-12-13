@@ -1,97 +1,63 @@
-name: macOS portability
+name: Windows $Error-variable fix proof (TEST ONLY)
 
+# Isolated CI branch only; NOT FOR MERGE. Reuses the registered dispatch path without modifying main.
+# Read-only token, no artifacts, no release/tag/upload steps. Proves on Windows PowerShell 5.1:
+#   RED   v1.0.5's bootstrap reports "Cannot overwrite variable Error" when the USB handoff fails;
+#   GREEN the fix reports the real failure, and every bootstrap and console scenario still passes.
 on:
-  push:
-  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: windows-error-variable-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  macos:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15-intel
-            architecture: x86_64
-          - runner: macos-15
-            architecture: arm64
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v5
-      - name: Install native dependencies
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Static guard (read-only automatic variables)
+        shell: powershell
         run: |
-          brew install --overwrite python@3.12 dfu-util libusb e2fsprogs openssl@3
-          "$(brew --prefix python@3.12)/bin/python3.12" -m venv "$RUNNER_TEMP/portability-venv"
-          "$RUNNER_TEMP/portability-venv/bin/python" -m pip install pytest pillow cryptography==46.0.3 certifi==2026.10.19
-          printf '%s\n' "$RUNNER_TEMP/portability-venv/bin" >> "$GITHUB_PATH"
-          printf 'TMPDIR=%s\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
-      - name: Check native launcher and USB enumeration
-        env:
-          EXPECTED_ARCHITECTURE: ${{ matrix.architecture }}
+          python -m unittest discover -s tests -p test_windows_automatic_variables.py -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: RED - v1.0.5 bootstrap masks the USB handoff failure (must reproduce)
+        shell: powershell
         run: |
-          test "$(uname -m)" = "$EXPECTED_ARCHITECTURE"
-          /bin/bash -n run.sh run-macos.sh
-          ./run.sh --help
-          ./run.sh detect
-      - name: Verify the native RCM-to-DFU entry helper
+          $base = Join-Path $env:RUNNER_TEMP 'base-v1.0.5'
+          New-Item -ItemType Directory -Force -Path (Join-Path $base 'scripts/release') | Out-Null
+          foreach ($file in @('scripts/release/bootstrap.ps1', 'scripts/release/console.ps1', 'usbipd.ps1')) {
+            $text = (git show ('2afc92a4b9f0bea5a52015f831d96619b3abd6ca:' + $file)) -join "`n"
+            if ($LASTEXITCODE -ne 0) { throw ('git show failed for ' + $file) }
+            [IO.File]::WriteAllText((Join-Path $base $file), $text + "`n")
+          }
+          $ErrorActionPreference = 'Continue'
+          $out = @(powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/release/test-bootstrap.ps1 -BootstrapPath (Join-Path $base 'scripts/release/bootstrap.ps1') -Scenario usb-declined 2>&1)
+          $code = $LASTEXITCODE
+          $ErrorActionPreference = 'Stop'
+          $out | ForEach-Object { Write-Output $_ }
+          $text = $out -join "`n"
+          if ($code -eq 0 -or $text -notmatch 'FAIL scenario: usb-declined' -or $text -notmatch 'Cannot overwrite variable Error') { throw ('RED not reproduced (exit ' + $code + ')') }
+          Write-Output 'RED reproduced on Windows PowerShell 5.1: v1.0.5 masks the USB handoff failure.'
+      - name: GREEN - every bootstrap scenario with the fix
+        shell: powershell
         run: |
-          test -x .build/file-level-entry/shofel2_t124
-          test -s .build/file-level-entry/intermezzo.bin
-          test -s .build/file-level-entry/dfu_stage2.bin
-          test "$(.build/file-level-entry/shofel2_t124 --dfu-stage-capability)" = "dfu-stage-launch=1"
-      - name: Build the entry payloads from source (Apple silicon)
-        if: matrix.architecture == 'arm64'
+          $PSVersionTable.PSVersion.ToString()
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/release/test-bootstrap.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: GREEN - every console scenario with the fix
+        shell: powershell
         run: |
-          brew install arm-none-eabi-gcc
-          python3 scripts/build_file_level_entry.py --build-payloads \
-            --source .build/ShofEL2-for-T124 --out "$RUNNER_TEMP/entry-from-source"
-          test "$("$RUNNER_TEMP/entry-from-source/shofel2_t124" --dfu-stage-capability)" = "dfu-stage-launch=1"
-      - name: Test Mac USB selection and launcher behavior
-        run: python3 -m unittest discover -s tests -p test_macos.py -v
-      - name: Test bounded DFU reads
-        run: python3 -m unittest discover -s tests -p test_dfu_bounded.py -v
-      - name: Test boot-screen delivery and bundled renderers
-        run: |
-          # Homebrew has no BusyBox formula; the BusyBox ash hook tests skip here and run in Linux CI/locally.
-          brew install coreutils node
-          ext4_prefix=$(brew --prefix e2fsprogs)
-          coreutils_prefix=$(brew --prefix coreutils)
-          openssl_prefix=$(brew --prefix openssl@3)
-          export PATH="$openssl_prefix/bin:$ext4_prefix/sbin:$ext4_prefix/bin:$coreutils_prefix/libexec/gnubin:$PATH"
-          python3 -m unittest discover -s tests -p 'test_boot_network_status*.py' -v
-          python3 -m unittest discover -s tests -p test_boot_network_release_gate.py -v
-          python3 -m unittest discover -s tests -p test_package.py -v
-          python3 -m unittest discover -s tests -p test_check_package.py -v
-          node tests/ota-safe-overlay.test.js
-          node tests/startup-view.test.js
-          node tests/startup-view.test.js assets/boot-network-status/startup-view-x11-early.js
-          node tests/startup-view-dom.test.js
-          node tests/startup-view.test.js assets/boot-network-status/startup-view-dom.js '^(default source|source |UTF8)'
-      - name: Test pinned direct-download image hosts offline
-        run: |
-          openssl_prefix=$(brew --prefix openssl@3)
-          export PATH="$openssl_prefix/bin:$PATH"
-          python3 -m pytest -q -p no:cacheprovider tests/test_flash_download_host.py
-      - name: Test authenticated hosted downloads and Phoenix var safety offline
-        run: |
-          ext4_prefix=$(brew --prefix e2fsprogs)
-          openssl_prefix=$(brew --prefix openssl@3)
-          export PATH="$openssl_prefix/bin:$ext4_prefix/sbin:$ext4_prefix/bin:$PATH"
-          python3 -m unittest discover -s tests -p 'test_hosted_*.py' -v
-          python3 -m unittest discover -s tests -p 'test_phoenix_flash*.py' -v
-          python3 -m unittest discover -s tests -p 'test_flashflow*.py' -v
-      - name: Test hosted TLS roots and network diagnostics offline
-        run: |
-          openssl_prefix=$(brew --prefix openssl@3)
-          export PATH="$openssl_prefix/bin:$PATH"
-          python3 -m pytest -q tests/test_hosted_macos_transport.py
-      - name: Test local ext4 update preparation
-        run: |
-          ext4_prefix=$(brew --prefix e2fsprogs)
-          export PATH="$ext4_prefix/sbin:$ext4_prefix/bin:$PATH"
-          python3 -m unittest discover -s tests -p test_calibration.py -v
-          python3 -m unittest discover -s tests -p test_updates.py -v
+          powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File scripts/release/test-console.ps1 -Case all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
