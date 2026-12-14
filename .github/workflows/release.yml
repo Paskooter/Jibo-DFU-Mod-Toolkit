@@ -46,17 +46,22 @@ jobs:
           - runner: ubuntu-22.04
             platform: Linux
             architecture: x86_64
+            timeout: 45
           - runner: windows-2022
             platform: Windows
             architecture: x64
+            timeout: 45
           - runner: macos-15
             platform: macOS
             architecture: arm64
+            timeout: 45
+          # Homebrew builds this runner's Python, Tk and OpenSSL from source.
           - runner: macos-15-intel
             platform: macOS
             architecture: x86_64
+            timeout: 120
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: ${{ matrix.timeout }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/download-artifact@v4
@@ -114,8 +119,20 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install native Mac build-only prerequisites
         if: matrix.platform == 'macOS'
+        env:
+          # Do not cascade-upgrade unrelated runner formulae (source builds on Intel).
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
         run: |
           test "$(uname -m)" = '${{ matrix.architecture }}'
+          # Homebrew no longer builds Intel bottles (Tier 3 since September 2026). On
+          # macos-15-intel python@3.12 upgrades openssl@3 from source, and relinking it
+          # fails on the image's /usr/local/bin/openssl symlink into openssl@1.1. That
+          # link is outside Homebrew's records ("brew unlink openssl@1.1" removes 0
+          # symlinks), so remove just that symlink first.
+          openssl_link="$(brew --prefix)/bin/openssl"
+          case "$(readlink "$openssl_link" || true)" in
+            */openssl@1.1/*) echo "Removing $openssl_link (image symlink into openssl@1.1)"; rm -f "$openssl_link" ;;
+          esac
           brew install --overwrite python@3.12 python-tk@3.12 pkg-config openssl@3
           "$(brew --prefix python@3.12)/bin/python3.12" -m venv .build-venv
           .build-venv/bin/python -m pip install pyinstaller==6.16.0 pytest pillow cryptography==46.0.3 certifi==2026.10.19

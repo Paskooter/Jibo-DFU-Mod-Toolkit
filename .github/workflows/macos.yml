@@ -19,13 +19,33 @@ jobs:
           - runner: macos-15
             architecture: arm64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 60
+    env:
+      # Homebrew no longer builds Intel bottles (Tier 3 since September 2026), so
+      # every formula it upgrades on macos-15-intel is rebuilt from source (and
+      # python@3.12's openssl@3 upgrade then fails to link over the image's
+      # openssl@1.1). Keep the runner's installed formulae and take Python and
+      # Node from the prebuilt actions below instead of Homebrew.
+      HOMEBREW_NO_INSTALL_UPGRADE: '1'
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        id: python
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
       - name: Install native dependencies
         run: |
-          brew install --overwrite python@3.12 dfu-util libusb e2fsprogs openssl@3
-          "$(brew --prefix python@3.12)/bin/python3.12" -m venv "$RUNNER_TEMP/portability-venv"
+          # Install only what the image lacks (naming an installed formula just logs an error).
+          missing=()
+          for formula in dfu-util libusb e2fsprogs openssl@3; do
+            brew list --formula "$formula" >/dev/null 2>&1 || missing+=("$formula")
+          done
+          if (( ${#missing[@]} )); then brew install --overwrite "${missing[@]}"; fi
+          "${{ steps.python.outputs.python-path }}" -m venv "$RUNNER_TEMP/portability-venv"
           "$RUNNER_TEMP/portability-venv/bin/python" -m pip install pytest pillow cryptography==46.0.3 certifi==2026.10.19
           printf '%s\n' "$RUNNER_TEMP/portability-venv/bin" >> "$GITHUB_PATH"
           printf 'TMPDIR=%s\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
@@ -57,7 +77,7 @@ jobs:
       - name: Test boot-screen delivery and bundled renderers
         run: |
           # Homebrew has no BusyBox formula; the BusyBox ash hook tests skip here and run in Linux CI/locally.
-          brew install coreutils node
+          brew install coreutils
           ext4_prefix=$(brew --prefix e2fsprogs)
           coreutils_prefix=$(brew --prefix coreutils)
           openssl_prefix=$(brew --prefix openssl@3)
